@@ -4,16 +4,54 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sefofinder"
-version = "1.1.0"
+dynamic = ["version"]
 description = "Passive subdomain discovery for domains you own or are authorized to assess."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Elsfa7-110" }]
+keywords = ["subdomain", "recon", "osint", "passive-dns", "security", "bug-bounty"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
 dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/Elsfa7-110/SefoFinder"
+Repository = "https://github.com/Elsfa7-110/SefoFinder"
+Issues = "https://github.com/Elsfa7-110/SefoFinder/issues"
 
 [project.scripts]
 sefofinder = "sefofinder.cli:main"
 
 [tool.setuptools]
 packages = ["sefofinder"]
+
+[tool.setuptools.dynamic]
+version = { attr = "sefofinder.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

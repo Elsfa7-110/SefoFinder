@@ -1,17 +1,53 @@
+"""Core of SefoFinder: passive subdomain discovery from public datasets.
+
+Every query function has the signature::
+
+    query_<source>(root: str, timeout: float, deadline: float | None = None) -> set[str]
+
+``timeout`` is the budget for the whole source query (including retries) and
+``deadline`` is an optional absolute ``time.monotonic()`` deadline.  Failures
+are reported by raising :class:`SourceError` so the caller can isolate them
+per source.
+"""
+
 from __future__ import annotations
 
+import http.client
 import json
+import os
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Iterable
 
-USER_AGENT = "SefoFinder/1.1 (+passive-subdomain-enumeration; Elsfa7-110)"
-DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
+__all__ = [
+    "DEFAULT_SOURCES",
+    "SOURCE_INFO",
+    "SOURCES",
+    "SourceError",
+    "SourceInfo",
+    "enumerate_subdomains",
+    "in_scope",
+    "normalize_domain",
+]
+
+USER_AGENT = "SefoFinder/1.2 (+passive-subdomain-enumeration; Elsfa7-110)"
+MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_ATTEMPTS = 3  # initial try + 2 retries
+RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+ERROR_SNIPPET_BYTES = 300
+MAX_PAGES = 10
+
+LABEL_RE = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+TOKEN_SPLIT_RE = re.compile(r"[\s,;]+")
+
+
+class SourceError(RuntimeError):
+    """A passive source could not be queried."""
 
 
 @dataclass(frozen=True)
@@ -24,154 +60,374 @@ class SourceInfo:
 SOURCE_INFO = {
     "crtsh": SourceInfo("crt.sh", "Certificate Transparency logs"),
     "hackertarget": SourceInfo("HackerTarget", "Passive DNS / host search"),
-    "otx": SourceInfo("AlienVault OTX", "Passive DNS threat-intelligence data"),
-    "certspotter": SourceInfo("Cert Spotter", "Certificate Transparency API"),
+    "otx": SourceInfo("AlienVault OTX", "Passive DNS threat-intelligence data", "Optional OTX_API_KEY"),
+    "certspotter": SourceInfo("Cert Spotter", "Certificate Transparency API", "Optional CERTSPOTTER_API_KEY"),
     "urlscan": SourceInfo("urlscan.io", "Public web-scan index"),
     "wayback": SourceInfo("Wayback Machine", "Internet Archive URL index"),
     "threatminer": SourceInfo("ThreatMiner", "Public passive-DNS intelligence"),
 }
 
 
+# ---------------------------------------------------------------------------
+# Normalisation and scope helpers
+# ---------------------------------------------------------------------------
+
+
 def normalize_domain(value: str) -> str:
-    value = value.strip().lower().rstrip(".")
-    if value.startswith("*."):
-        value = value[2:]
+    """Return a lowercase ASCII root domain or raise ``ValueError``."""
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid domain: {value!r}")
+    value = value.strip().lower()
+    if not value:
+        raise ValueError("Invalid domain: empty value")
+    if value.startswith("//"):
+        value = "http:" + value
     if "://" in value:
         value = urllib.parse.urlsplit(value).hostname or ""
-    if "/" in value or ":" in value or not value:
+    value = value.rstrip(".")
+    while value.startswith("*."):
+        value = value[2:]
+    if not value:
+        raise ValueError("Invalid domain: empty value")
+    if any(char in value for char in "/@?# \t\r\n"):
         raise ValueError(f"Invalid domain: {value!r}")
+    if ":" in value:
+        # Tolerate "example.com:443"; anything else with a colon is invalid.
+        host, _, port = value.rpartition(":")
+        if not host or not port.isdigit():
+            raise ValueError(f"Invalid domain: {value!r}")
+        value = host
     try:
         value = value.encode("idna").decode("ascii")
     except UnicodeError as exc:
         raise ValueError(f"Invalid internationalized domain: {value!r}") from exc
-    if not DOMAIN_RE.fullmatch(value):
+    if not _valid_root_domain(value):
         raise ValueError(f"Invalid domain: {value!r}")
     return value
 
 
 def in_scope(host: str, root: str) -> bool:
-    host = host.lower().rstrip(".")
+    """True when ``host`` is the root domain itself or a subdomain of it."""
+    host = host.strip().lower().rstrip(".")
+    root = root.strip().lower().rstrip(".")
+    if not root or not host:
+        return False
     return host == root or host.endswith("." + root)
 
 
-def _get(url: str, timeout: float, retries: int = 2) -> bytes:
-    last_error: Exception | None = None
-    for attempt in range(retries + 1):
-        request = urllib.request.Request(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json,text/plain,text/html,*/*"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                if response.status != 200:
-                    raise RuntimeError(f"HTTP {response.status}")
-                return response.read(12 * 1024 * 1024)
-        except urllib.error.HTTPError as exc:
-            last_error = RuntimeError(f"HTTP {exc.code}")
-            if exc.code not in (429, 500, 502, 503, 504) or attempt == retries:
-                raise last_error from exc
-            retry_after = exc.headers.get("Retry-After")
-            try:
-                delay = min(8.0, max(0.5, float(retry_after))) if retry_after else 0.6 * (2 ** attempt)
-            except ValueError:
-                delay = 0.6 * (2 ** attempt)
-            time.sleep(delay)
-        except (urllib.error.URLError, TimeoutError) as exc:
-            last_error = exc
-            if attempt == retries:
-                raise
-            time.sleep(0.5 * (2 ** attempt))
-    raise RuntimeError(str(last_error or "Request failed"))
+def _valid_hostname(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    return all(LABEL_RE.fullmatch(label) for label in host.split("."))
 
 
-def _clean_names(values, root: str) -> set[str]:
+def _valid_root_domain(value: str) -> bool:
+    """A root domain needs at least two labels and a non-numeric TLD."""
+    labels = value.split(".")
+    if len(labels) < 2 or not _valid_hostname(value):
+        return False
+    return not labels[-1].isdigit()
+
+
+def _clean_names(values: Iterable[object], root: str) -> set[str]:
+    """Normalise raw source output and keep only in-scope hostnames."""
     found: set[str] = set()
     for value in values:
-        if not isinstance(value, str):
+        if not isinstance(value, str) or not value:
             continue
-        for candidate in value.splitlines():
-            host = candidate.strip().lower().rstrip(".").removeprefix("*.")
-            if host and in_scope(host, root):
+        for raw in TOKEN_SPLIT_RE.split(value):
+            host = raw.strip().strip("\"'<>()[]").lower().rstrip(".")
+            if not host:
+                continue
+            if "://" in host:
+                host = urllib.parse.urlsplit(host).hostname or ""
+            elif "/" in host:
+                host = host.split("/", 1)[0]
+            if "@" in host:
+                host = host.rsplit("@", 1)[1]
+            if ":" in host:
+                host = host.split(":", 1)[0]
+            host = host.removeprefix("*.")
+            if not host:
+                continue
+            try:
+                host = host.encode("idna").decode("ascii")
+            except UnicodeError:
+                continue
+            if _valid_hostname(host) and in_scope(host, root):
                 found.add(host)
     return found
 
 
-def query_crtsh(root: str, timeout: float) -> set[str]:
-    url = "https://crt.sh/?" + urllib.parse.urlencode({"q": "%25." + root, "output": "json"})
-    data = json.loads(_get(url, timeout).decode("utf-8", errors="replace"))
-    return _clean_names((row.get("name_value", "") for row in data if isinstance(row, dict)), root) if isinstance(data, list) else set()
+# ---------------------------------------------------------------------------
+# HTTP plumbing
+# ---------------------------------------------------------------------------
 
 
-def query_hackertarget(root: str, timeout: float) -> set[str]:
-    url = "https://api.hackertarget.com/hostsearch/?" + urllib.parse.urlencode({"q": root})
-    text = _get(url, timeout).decode("utf-8", errors="replace")
-    if "error" in text.lower()[:100] or "API count exceeded" in text:
-        raise RuntimeError(text.strip()[:180])
-    return _clean_names((line.split(",", 1)[0] for line in text.splitlines()), root)
+def _time_left(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
 
 
-def query_otx(root: str, timeout: float) -> set[str]:
-    url = f"https://otx.alienvault.com/api/v1/indicators/domain/{urllib.parse.quote(root)}/passive_dns"
-    data = json.loads(_get(url, timeout).decode("utf-8", errors="replace"))
-    rows = data.get("passive_dns", []) if isinstance(data, dict) else []
-    return _clean_names((row.get("hostname", "") for row in rows if isinstance(row, dict)), root)
+def _retry_delay(retry_after: str | None, attempt: int) -> float:
+    if retry_after:
+        try:
+            return min(10.0, max(0.5, float(retry_after.strip())))
+        except ValueError:
+            pass
+    return min(10.0, 0.6 * (2**attempt))
 
 
-def query_certspotter(root: str, timeout: float) -> set[str]:
-    params = urllib.parse.urlencode({"domain": root, "include_subdomains": "true", "expand": "dns_names"})
-    data = json.loads(_get("https://api.certspotter.com/v1/issuances?" + params, timeout).decode("utf-8", errors="replace"))
-    names = []
-    if isinstance(data, list):
-        for row in data:
-            if isinstance(row, dict):
-                names.extend(row.get("dns_names", []))
-    return _clean_names(names, root)
+def _snippet(body: bytes) -> str:
+    text = body[:ERROR_SNIPPET_BYTES].decode("utf-8", errors="replace")
+    text = " ".join(text.split())
+    if text.startswith("<"):
+        title = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+        text = title.group(1) if title else re.sub(r"<[^>]+>", " ", text)
+        text = " ".join(text.split())
+    return text[:180]
 
 
-def query_urlscan(root: str, timeout: float) -> set[str]:
-    params = urllib.parse.urlencode({"q": f"domain:{root}", "size": "1000"})
-    data = json.loads(_get("https://urlscan.io/api/v1/search/?" + params, timeout).decode("utf-8", errors="replace"))
-    names = []
-    for row in data.get("results", []) if isinstance(data, dict) else []:
+def _fetch(
+    url: str,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+    headers: dict[str, str] | None = None,
+) -> bytes:
+    """GET ``url`` with bounded retries/backoff and return the response body."""
+    request_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json,text/plain,text/html,*/*",
+    }
+    if headers:
+        request_headers.update(headers)
+
+    last_error: SourceError | None = None
+    for attempt in range(MAX_ATTEMPTS):
+        remaining = _time_left(deadline)
+        if remaining is not None and remaining <= 0:
+            suffix = f" (last error: {last_error})" if last_error else ""
+            raise SourceError(f"timed out after {timeout:g}s{suffix}")
+        attempt_timeout = timeout if remaining is None else min(timeout, remaining)
+
+        request = urllib.request.Request(url, headers=request_headers)
+        try:
+            with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
+                body = response.read(MAX_BODY_BYTES + 1)
+                if len(body) > MAX_BODY_BYTES:
+                    raise SourceError(f"response exceeded {MAX_BODY_BYTES // (1024 * 1024)} MB")
+                if not body:
+                    raise SourceError("empty response")
+                return body
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = _snippet(exc.read(ERROR_SNIPPET_BYTES))
+            except Exception:  # noqa: BLE001 - body is best-effort context only
+                detail = ""
+            message = f"HTTP {exc.code}" + (f": {detail}" if detail else "")
+            last_error = SourceError(message)
+            if exc.code not in RETRYABLE_STATUS or attempt == MAX_ATTEMPTS - 1:
+                raise last_error from exc
+            delay = _retry_delay(exc.headers.get("Retry-After") if exc.headers else None, attempt)
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_error = SourceError(f"network error: {reason}")
+            if attempt == MAX_ATTEMPTS - 1:
+                raise last_error from exc
+            delay = min(6.0, 0.5 * (2**attempt))
+
+        # Never sleep past the deadline; the next iteration reports the timeout.
+        left = _time_left(deadline)
+        time.sleep(delay if left is None else max(0.0, min(delay, left)))
+
+    raise last_error or SourceError("request failed")
+
+
+def _fetch_json(
+    url: str,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+    headers: dict[str, str] | None = None,
+):
+    body = _fetch(url, timeout, deadline=deadline, headers=headers)
+    try:
+        return json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise SourceError(f"invalid JSON response: {_snippet(body)!r}") from exc
+
+
+def _otx_headers() -> dict[str, str] | None:
+    key = (os.environ.get("OTX_API_KEY") or os.environ.get("ALIENVAULT_OTX_KEY") or "").strip()
+    return {"X-OTX-API-KEY": key} if key else None
+
+
+def _certspotter_headers() -> dict[str, str] | None:
+    key = (os.environ.get("CERTSPOTTER_API_KEY") or "").strip()
+    return {"Authorization": f"Bearer {key}"} if key else None
+
+
+# ---------------------------------------------------------------------------
+# Passive sources
+# ---------------------------------------------------------------------------
+
+
+def query_crtsh(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    # crt.sh expects a SQL LIKE pattern: "%.example.com". urlencode turns the
+    # percent sign into %25, so the pattern must not be pre-encoded.
+    url = "https://crt.sh/?" + urllib.parse.urlencode({"q": f"%.{root}", "output": "json"})
+    data = _fetch_json(url, timeout, deadline=deadline)
+    if not isinstance(data, list):
+        raise SourceError("unexpected crt.sh response (expected a JSON array)")
+    names: list[str] = []
+    for row in data:
         if not isinstance(row, dict):
             continue
-        page = row.get("page", {})
-        task = row.get("task", {})
-        if isinstance(page, dict):
-            names.append(page.get("domain", ""))
-            url = page.get("url", "")
-            if url:
-                names.append(urllib.parse.urlsplit(url).hostname or "")
-        if isinstance(task, dict):
-            names.append(task.get("domain", ""))
+        names.append(row.get("name_value", ""))
+        names.append(row.get("common_name", ""))
     return _clean_names(names, root)
 
 
-def query_wayback(root: str, timeout: float) -> set[str]:
-    params = urllib.parse.urlencode({
-        "url": f"*.{root}/*", "output": "json", "fl": "original", "collapse": "urlkey", "filter": "statuscode:200"
-    })
-    data = _get("https://web.archive.org/cdx/search/cdx?" + params, timeout).decode("utf-8", errors="replace")
-    names = []
-    for line in data.splitlines():
-        if line.startswith("["):
-            try:
-                row = json.loads(line)
-                if isinstance(row, list) and row:
-                    names.append(urllib.parse.urlsplit(str(row[0])).hostname or "")
-            except json.JSONDecodeError:
+def query_hackertarget(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    url = "https://api.hackertarget.com/hostsearch/?" + urllib.parse.urlencode({"q": root})
+    text = _fetch(url, timeout, deadline=deadline).decode("utf-8", errors="replace").strip()
+    if not text:
+        raise SourceError("empty response")
+    first_line = text.splitlines()[0].strip()
+    lowered = text.lower()
+    if lowered.startswith("error") or "api count exceeded" in lowered:
+        raise SourceError(first_line[:180])
+    names = [line.split(",", 1)[0].strip() for line in text.splitlines() if line.strip()]
+    return _clean_names(names, root)
+
+
+def query_otx(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    base = f"https://otx.alienvault.com/api/v1/indicators/domain/{urllib.parse.quote(root)}/passive_dns"
+    headers = _otx_headers()
+    names: list[str] = []
+    for page in range(1, MAX_PAGES + 1):
+        data = _fetch_json(f"{base}?page={page}", timeout, deadline=deadline, headers=headers)
+        if not isinstance(data, dict):
+            raise SourceError("unexpected OTX response (expected a JSON object)")
+        rows = data.get("passive_dns") or []
+        if not isinstance(rows, list):
+            raise SourceError("unexpected OTX response (missing passive_dns list)")
+        names.extend(row.get("hostname", "") for row in rows if isinstance(row, dict))
+        has_next = data.get("has_next")
+        if has_next is None:
+            # Older API deployments omit has_next; a short page means the end.
+            if len(rows) < 500:
+                break
+        elif not has_next:
+            break
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            break
+    return _clean_names(names, root)
+
+
+def query_certspotter(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    headers = _certspotter_headers()
+    names: list[str] = []
+    after: str | None = None
+    for _page in range(MAX_PAGES):
+        params = {"domain": root, "include_subdomains": "true", "expand": "dns_names"}
+        if after:
+            params["after"] = after
+        url = "https://api.certspotter.com/v1/issuances?" + urllib.parse.urlencode(params)
+        data = _fetch_json(url, timeout, deadline=deadline, headers=headers)
+        if not isinstance(data, list):
+            raise SourceError("unexpected Cert Spotter response (expected a JSON array)")
+        if not data:
+            break
+        for row in data:
+            if not isinstance(row, dict):
                 continue
+            dns_names = row.get("dns_names") or []
+            if isinstance(dns_names, list):
+                names.extend(name for name in dns_names if isinstance(name, str))
+        last = data[-1]
+        last_id = last.get("id") if isinstance(last, dict) else None
+        if len(data) < 100 or not last_id:
+            break
+        after = str(last_id)
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            break
     return _clean_names(names, root)
 
 
-def query_threatminer(root: str, timeout: float) -> set[str]:
+def query_urlscan(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    params = urllib.parse.urlencode({"q": f"domain:{root}", "size": "1000"})
+    data = _fetch_json("https://urlscan.io/api/v1/search/?" + params, timeout, deadline=deadline)
+    if not isinstance(data, dict):
+        raise SourceError("unexpected urlscan response (expected a JSON object)")
+    names: list[str] = []
+    for row in data.get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        canonical = row.get("canonical")
+        blocks = [row.get("page"), row.get("task")]
+        if isinstance(canonical, dict):
+            blocks.extend([canonical.get("page"), canonical.get("task")])
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            names.append(block.get("domain", ""))
+            url = block.get("url", "")
+            if isinstance(url, str) and url:
+                names.append(urllib.parse.urlsplit(url).hostname or "")
+    return _clean_names(names, root)
+
+
+def query_wayback(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    params = urllib.parse.urlencode(
+        {
+            "url": f"*.{root}/*",
+            "output": "json",
+            "fl": "original",
+            "collapse": "urlkey",
+            "filter": "statuscode:200",
+            "limit": "100000",
+        }
+    )
+    body = _fetch("https://web.archive.org/cdx/search/cdx?" + params, timeout, deadline=deadline)
+    text = body.decode("utf-8", errors="replace")
+    stripped = text.lstrip()
+    if stripped.startswith("<"):
+        raise SourceError("Wayback CDX returned an HTML error page")
+    names: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("["):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, list) and row and isinstance(row[0], str):
+            names.append(urllib.parse.urlsplit(row[0]).hostname or "")
+    return _clean_names(names, root)
+
+
+def query_threatminer(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
     params = urllib.parse.urlencode({"q": root, "rt": "5"})
-    data = json.loads(_get("https://api.threatminer.org/v2/domain.php?" + params, timeout).decode("utf-8", errors="replace"))
-    rows = data.get("results", []) if isinstance(data, dict) else []
-    return _clean_names(rows, root)
+    data = _fetch_json("https://api.threatminer.org/v2/domain.php?" + params, timeout, deadline=deadline)
+    if not isinstance(data, dict):
+        raise SourceError("unexpected ThreatMiner response (expected a JSON object)")
+    status = str(data.get("status_code", "200"))
+    if status != "200":
+        raise SourceError(data.get("status_message") or f"ThreatMiner status {status}")
+    rows = data.get("results") or []
+    if not isinstance(rows, list):
+        raise SourceError("unexpected ThreatMiner response (missing results list)")
+    return _clean_names((row for row in rows if isinstance(row, str)), root)
 
 
-SOURCES = {
+SOURCES: dict[str, Callable[[str, float, float | None], set[str]]] = {
     "crtsh": query_crtsh,
     "hackertarget": query_hackertarget,
     "otx": query_otx,
@@ -183,24 +439,47 @@ SOURCES = {
 DEFAULT_SOURCES = list(SOURCES)
 
 
-def enumerate_subdomains(root: str, sources: Iterable[str], timeout: float = 20.0, workers: int = 5):
+def _run_source(name: str, root: str, timeout: float) -> set[str]:
+    # The budget starts when the source actually starts running, not when the
+    # batch was submitted, so queued sources are not starved by --workers.
+    return SOURCES[name](root, timeout, time.monotonic() + timeout)
+
+
+def enumerate_subdomains(
+    root: str,
+    sources: Iterable[str],
+    timeout: float = 20.0,
+    workers: int = 5,
+) -> tuple[list[dict], dict[str, str]]:
+    """Query ``sources`` for ``root`` and return ``(findings, errors)``."""
     root = normalize_domain(root)
-    selected = list(dict.fromkeys(sources))
-    unknown = sorted(set(selected) - SOURCES.keys())
+    if timeout <= 0:
+        raise ValueError("Timeout must be greater than zero.")
+    if isinstance(sources, str):
+        sources = sources.split(",")
+    selected = list(
+        dict.fromkeys(
+            item.strip().lower() for item in sources if isinstance(item, str) and item.strip()
+        )
+    )
+    unknown = sorted(set(selected) - set(SOURCES))
     if unknown:
         raise ValueError("Unknown source(s): " + ", ".join(unknown))
     if not selected:
         raise ValueError("Select at least one source.")
+
     results: dict[str, set[str]] = {}
     errors: dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(selected)))) as pool:
-        futures = {pool.submit(SOURCES[name], root, timeout): name for name in selected}
+    pool_size = max(1, min(int(workers), len(selected)))
+    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+        futures = {pool.submit(_run_source, name, root, float(timeout)): name for name in selected}
         for future in as_completed(futures):
             name = futures[future]
             try:
                 results[name] = future.result()
-            except Exception as exc:
-                errors[name] = str(exc)[:240]
+            except Exception as exc:  # noqa: BLE001 - one source must not kill the run
+                errors[name] = str(exc)[:240] or exc.__class__.__name__
+
     merged: dict[str, list[str]] = {}
     for source, hosts in results.items():
         for host in hosts:

@@ -2,15 +2,16 @@
 
 # SefoFinder
 
-**SefoFinder 1.1.0** is a concurrent, passive subdomain discovery tool.
+**SefoFinder 1.2.0** is a concurrent, passive subdomain discovery tool.
 
 - Seven passive public-data sources: crt.sh, HackerTarget, AlienVault OTX, Cert Spotter, urlscan.io, Wayback Machine, and ThreatMiner
-- Concurrent requests, bounded timeouts, and retry/backoff for transient HTTP failures
-- Strict root-domain scope filtering and wildcard cleanup
+- Concurrent requests with a per-source time budget and retry/backoff for transient HTTP failures
+- Strict root-domain scope filtering, wildcard cleanup, and IDN (punycode) support
 - Source attribution for every discovered hostname
 - TXT, JSON, and CSV output
 - Single-domain, domain-list, and stdin input
-- No API keys required for the default source set
+- Clean stdout: banners and progress go to stderr, so `--json` is always valid JSON
+- No API keys required for the default source set; optional keys improve upstream rate limits
 
 **Credits: Elsfa7-110**
 
@@ -53,42 +54,76 @@ sefofinder -d example.com -o results.csv
 sefofinder -dL domains.txt -o all-results.json
 cat domains.txt | sefofinder --json
 
-# Tune parallelism and timeout
+# Tune the per-source time budget and parallelism
 sefofinder -d example.com --timeout 30 --workers 7
+
+# Machine-readable output without progress noise
+sefofinder -d example.com --json --quiet
 ```
 
 ## Passive sources
 
-| ID | Provider | Data type |
-|---|---|---|
-| `crtsh` | crt.sh | Certificate Transparency |
-| `hackertarget` | HackerTarget | Passive DNS / host search |
-| `otx` | AlienVault OTX | Passive DNS |
-| `certspotter` | Cert Spotter | Certificate Transparency |
-| `urlscan` | urlscan.io | Public scan index |
-| `wayback` | Internet Archive | Archived URLs |
-| `threatminer` | ThreatMiner | Passive DNS intelligence |
+| ID | Provider | Data type | Auth |
+|---|---|---|---|
+| `crtsh` | crt.sh | Certificate Transparency | No key |
+| `hackertarget` | HackerTarget | Passive DNS / host search | No key |
+| `otx` | AlienVault OTX | Passive DNS | Optional `OTX_API_KEY` |
+| `certspotter` | Cert Spotter | Certificate Transparency | Optional `CERTSPOTTER_API_KEY` |
+| `urlscan` | urlscan.io | Public scan index | No key |
+| `wayback` | Internet Archive | Archived URLs | No key |
+| `threatminer` | ThreatMiner | Passive DNS intelligence | No key |
 
-Source availability and rate limits are controlled by the providers and can change. SefoFinder isolates source failures, reports them, and keeps results from sources that succeeded.
+Source availability and rate limits are controlled by the providers and can change. SefoFinder isolates source failures, reports them with the provider's error message, and keeps results from sources that succeeded. A source that is rate-limited or down is reported; it never aborts the run.
+
+Optional keys are read from the environment:
+
+```bash
+export OTX_API_KEY="..."
+export CERTSPOTTER_API_KEY="..."
+```
 
 ## Options
 
 | Option | Description |
 |---|---|
-| `-d, --domain` | Root domain |
-| `-dL, --domain-list` | File containing root domains |
+| `-d, --domain` | Root domain (URLs, `*.` wildcards, and `host:port` are accepted) |
+| `-dL, --domain-list` | File containing one root domain per line (`#` comments allowed) |
 | `-s, --sources` | Comma-separated source IDs; all seven are enabled by default |
 | `--list-sources` | List available providers |
-| `-t, --timeout` | Per-source timeout in seconds (1–180) |
-| `-w, --workers` | Concurrent source requests (1–12) |
+| `-t, --timeout` | Time budget per source in seconds, including retries (1–180, default 20) |
+| `-w, --workers` | Maximum concurrent source queries (1–12, default 5) |
 | `-o, --output` | Output path; `.json` and `.csv` inferred by extension, otherwise TXT |
 | `--json` | Print JSON to stdout |
+| `-q, --quiet` | Suppress the banner and progress messages |
 | `--version` | Show version |
 | `--credits` | Show project credits |
 
 ## Output
 
 Text output contains one hostname per line. JSON and CSV include source attribution and a discovery timestamp. A hostname is retained only when it equals the root domain or ends with `.` plus the root domain, preventing lookalike suffixes from entering the results.
+
+JSON record shape:
+
+```json
+[
+  {
+    "domain": "api.example.com",
+    "sources": ["crtsh", "urlscan"],
+    "discovered_at": 1764540000.0
+  }
+]
+```
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Run completed (including runs that found no subdomains) |
+| `1` | Every selected source failed for at least one domain |
+| `2` | Invalid usage or input (bad domain, unreadable file, unknown source) |
+| `130` | Interrupted with Ctrl-C |
+
+Partial source failures return `0` and are reported on stderr.
 
 ## Credits and license
 
