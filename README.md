@@ -2,10 +2,9 @@
 
 # SefoFinder
 
-**SefoFinder 1.5.0** is a concurrent, passive subdomain discovery tool.
+**SefoFinder 1.6.0** is a concurrent, passive subdomain discovery tool.
 
-- Fifteen keyless passive sources out of the box: crt.sh, crt.name, Cert Spotter, HackerTarget, urlscan.io, Wayback Machine, Arquivo.pt, RapidDNS, Mnemonic PassiveDNS, Common Crawl, subdomain.center, AnubisDB, DNSDumpster, scanmalware, and Hudson Rock
-- Four optional key-gated sources: AlienVault OTX, Chaos, VirusTotal, and Netlas — enabled automatically when their API key is exported
+- Fifteen passive sources, none of which needs an API key: crt.sh, crt.name, Cert Spotter, HackerTarget, urlscan.io, Wayback Machine, Arquivo.pt, RapidDNS, Mnemonic PassiveDNS, Common Crawl, subdomain.center, AnubisDB, DNSDumpster, scanmalware, and Hudson Rock
 - Concurrent requests with a per-source time budget and retry/backoff for transient HTTP failures
 - Strict root-domain scope filtering, wildcard cleanup, and IDN (punycode) support
 - Source attribution for every discovered hostname
@@ -14,6 +13,12 @@
 - Clean stdout: banners and progress go to stderr, so `--json` is always valid JSON
 
 **Credits: Elsfa7-110**
+
+## What changed in 1.6.0
+
+- **Removed:** `otx`, `chaos`, `virustotal`, and `netlas` — every source in the tool now works without credentials
+- **Removed:** the key registry (`KEY_ENV`, `KEYED_SOURCES`, `default_sources()`); `DEFAULT_SOURCES` is simply every registered source
+- **Kept:** `CERTSPOTTER_API_KEY` remains optional — it only raises Cert Spotter's rate limit and is never required
 
 ## What changed in 1.5.0
 
@@ -100,12 +105,8 @@ sefofinder -d example.com --json --quiet
 | `crtname` | crt.name | Certificate Transparency search | No key |
 | `scanmalware` | scanmalware.com | CT-derived DNS record index | No key |
 | `hudsonrock` | Hudson Rock | Hostnames leaked in infostealer logs | No key |
-| `chaos` | Chaos | ProjectDiscovery bug-bounty DNS dataset | Requires `CHAOS_KEY` |
-| `virustotal` | VirusTotal | Passive DNS from the VT graph | Requires `VIRUSTOTAL_API_KEY` |
-| `netlas` | Netlas.io | Internet-wide scan and DNS index | Requires `NETLAS_API_KEY` |
-| `otx` | AlienVault OTX | Passive DNS intelligence | Requires `OTX_API_KEY` |
 
-The default run uses every keyless source. Key-gated sources are added automatically when their key is exported; without a key they are skipped instead of failing.
+Every source works without credentials, and the default run uses all of them. `CERTSPOTTER_API_KEY` is the only key the tool understands, and only as an optional rate-limit boost.
 
 DNSDumpster only returns 50 rows per domain on its free tier, so treat it as a top-up rather than a full list. AnubisDB and RapidDNS are fast but their upstream data varies by domain age.
 
@@ -113,16 +114,12 @@ Archives can be blocked by IP reputation (Internet Archive answers `429` to data
 
 Source availability and rate limits are controlled by the providers and can change. SefoFinder isolates source failures, reports them with the provider's error message, and keeps results from sources that succeeded. A source that is rate-limited or down is reported; it never aborts the run.
 
-Slow upstreams get a larger budget than `--timeout`: `crtsh` uses 2x and `commoncrawl`/`virustotal`/`netlas` 1.5x, because their cold queries regularly take 30-60 seconds.
+Slow upstreams get a larger budget than `--timeout`: `crtsh` uses 2x and `commoncrawl` 1.5x, because their cold queries regularly take 30-60 seconds.
 
-Keys are read from the environment (aliases in brackets):
+Cert Spotter also works anonymously; an optional key is read from the environment:
 
 ```bash
-export CERTSPOTTER_API_KEY="..."      # optional, raises CT rate limits
-export OTX_API_KEY="..."              # [ALIENVAULT_OTX_KEY]
-export CHAOS_KEY="..."                # [PDCP_API_KEY] - cloud.projectdiscovery.io
-export VIRUSTOTAL_API_KEY="..."       # [VT_API_KEY]
-export NETLAS_API_KEY="..."           # app.netlas.io
+export CERTSPOTTER_API_KEY="..."   # optional, raises CT rate limits
 ```
 
 ## Options
@@ -131,7 +128,7 @@ export NETLAS_API_KEY="..."           # app.netlas.io
 |---|---|
 | `-d, --domain` | Root domain (URLs, `*.` wildcards, and `host:port` are accepted) |
 | `-dL, --domain-list` | File containing one root domain per line (`#` comments allowed) |
-| `-s, --sources` | Comma-separated source IDs; every keyless source is enabled by default |
+| `-s, --sources` | Comma-separated source IDs; every source is enabled by default |
 | `--list-sources` | List available providers |
 | `-t, --timeout` | Base time budget per source in seconds, including retries (1–180, default 30) |
 | `-w, --workers` | Maximum concurrent source queries (1–12, default 5) |

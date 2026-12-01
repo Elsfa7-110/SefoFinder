@@ -136,20 +136,6 @@ def test_hackertarget_surfaces_errors(monkeypatch, body):
         core.query_hackertarget("example.com", 5)
 
 
-def test_otx_parser_and_pagination(monkeypatch):
-    pages = {
-        1: {"has_next": True, "passive_dns": [{"hostname": "a.example.com"}]},
-        2: {"has_next": False, "passive_dns": [{"hostname": "b.example.com"}, {"hostname": "badexample.com"}]},
-    }
-
-    def fake_fetch_json(url, *_a, **_k):
-        assert "page=" in url
-        return pages[int(url.rsplit("page=", 1)[1])]
-
-    monkeypatch.setattr(core, "_fetch_json", fake_fetch_json)
-    assert core.query_otx("example.com", 5) == {"a.example.com", "b.example.com"}
-
-
 def test_certspotter_parser_and_pagination(monkeypatch):
     first = [{"id": f"id{i}", "dns_names": [f"h{i}.example.com"]} for i in range(100)]
     second = [{"id": "z", "dns_names": ["www.example.com", "*.dev.example.com", "other.test"]}]
@@ -322,68 +308,6 @@ def test_dnsdumpster_detects_throttling(monkeypatch):
         core.query_dnsdumpster("example.com", 5)
 
 
-def test_chaos_prefixes_relative_labels(monkeypatch):
-    monkeypatch.setenv("CHAOS_KEY", "dummy")
-    payload = {"domain": "example.com", "subdomains": ["dev", "api.example.com", "badexample.com"]}
-    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
-    assert core.query_chaos("example.com", 5) == {"dev.example.com", "api.example.com"}
-    monkeypatch.delenv("CHAOS_KEY")
-
-
-def test_chaos_requires_key(monkeypatch):
-    monkeypatch.delenv("CHAOS_KEY", raising=False)
-    monkeypatch.delenv("PDCP_API_KEY", raising=False)
-    with pytest.raises(core.SourceError, match="CHAOS_KEY"):
-        core.query_chaos("example.com", 5)
-
-
-def test_virustotal_paginates_with_cursor(monkeypatch):
-    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "dummy")
-    pages = [
-        {"data": [{"id": "a.example.com"}], "meta": {"cursor": "page2"}},
-        {"data": [{"id": "b.example.com"}, {"id": "badexample.com"}], "meta": {}},
-    ]
-    calls = []
-
-    def fake_fetch_json(url, *_a, **_k):
-        calls.append(url)
-        return pages[len(calls) - 1]
-
-    monkeypatch.setattr(core, "_fetch_json", fake_fetch_json)
-    assert core.query_virustotal("example.com", 5) == {"a.example.com", "b.example.com"}
-    assert "cursor=page2" in calls[1]
-    monkeypatch.delenv("VIRUSTOTAL_API_KEY")
-
-
-def test_virustotal_requires_key(monkeypatch):
-    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
-    monkeypatch.delenv("VT_API_KEY", raising=False)
-    with pytest.raises(core.SourceError, match="VIRUSTOTAL_API_KEY"):
-        core.query_virustotal("example.com", 5)
-
-
-def test_netlas_reads_nested_data_domain(monkeypatch):
-    monkeypatch.setenv("NETLAS_API_KEY", "dummy")
-    payload = {
-        "items": [
-            {"data": {"domain": "a.example.com"}},
-            {"data": {"domain": "badexample.com"}},
-            {"data": {}},
-        ]
-    }
-    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
-    assert core.query_netlas("example.com", 5) == {"a.example.com"}
-    monkeypatch.delenv("NETLAS_API_KEY")
-
-
-def test_netlas_surfaces_daily_limit(monkeypatch):
-    monkeypatch.setenv("NETLAS_API_KEY", "dummy")
-    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: {"error": "daily request limit exceeded"})
-    with pytest.raises(core.SourceError, match="daily request limit"):
-        core.query_netlas("example.com", 5)
-    monkeypatch.delenv("NETLAS_API_KEY")
-
-
 def test_crtname_parses_json_objects(monkeypatch):
     body = b'[{"sub": "tesla.com"}, {"sub": "auth.tesla.com"}, {"sub": "badexample.org"}]'
     monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
@@ -450,13 +374,12 @@ def test_hudsonrock_tolerates_missing_data(monkeypatch):
     assert core.query_hudsonrock("example.com", 5) == set()
 
 
-def test_env_key_aliases(monkeypatch):
-    monkeypatch.setenv("PDCP_API_KEY", "chaos-alias")
-    assert core._env_key("chaos") == "chaos-alias"
-    monkeypatch.setenv("CHAOS_KEY", "chaos-primary")
-    assert core._env_key("chaos") == "chaos-primary"
-    monkeypatch.delenv("CHAOS_KEY")
-    monkeypatch.delenv("PDCP_API_KEY")
+def test_certspotter_key_is_optional(monkeypatch):
+    monkeypatch.delenv("CERTSPOTTER_API_KEY", raising=False)
+    assert core._certspotter_headers() is None
+    monkeypatch.setenv("CERTSPOTTER_API_KEY", "dummy")
+    assert core._certspotter_headers() == {"Authorization": "Bearer dummy"}
+    monkeypatch.delenv("CERTSPOTTER_API_KEY")
 
 
 # ---------------------------------------------------------------------------
@@ -464,18 +387,12 @@ def test_env_key_aliases(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_default_sources_split_keyless_and_keyed():
-    assert core.KEYED_SOURCES == {"otx", "chaos", "virustotal", "netlas"}
-    assert set(core.DEFAULT_SOURCES) == set(core.SOURCES) - core.KEYED_SOURCES
-    assert set(core.default_sources()) == set(core.DEFAULT_SOURCES)  # no keys in the environment
-
-
-def test_default_sources_enable_keyed_sources_when_keys_exist(monkeypatch):
-    monkeypatch.setenv("OTX_API_KEY", "dummy")
-    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "dummy")
-    enabled = set(core.default_sources())
-    assert {"otx", "virustotal"} <= enabled
-    assert "chaos" not in enabled and "netlas" not in enabled
+def test_every_source_is_keyless_and_enabled_by_default():
+    # No source may require an API key: every registered source ships by default.
+    assert set(core.DEFAULT_SOURCES) == set(core.SOURCES) == set(core.SOURCE_INFO)
+    assert len(core.DEFAULT_SOURCES) == 15
+    for keyed in ("otx", "chaos", "virustotal", "netlas", "shodan", "censys"):
+        assert keyed not in core.SOURCES
 
 
 def test_enumerate_merges_attribution_and_isolates_errors(monkeypatch):

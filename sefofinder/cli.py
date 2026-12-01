@@ -11,9 +11,9 @@ from pathlib import Path
 
 from . import __version__
 from .core import (
+    DEFAULT_SOURCES,
     SOURCE_INFO,
     SOURCES,
-    default_sources,
     enumerate_subdomains,
     normalize_domain,
 )
@@ -38,8 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-s",
         "--sources",
-        default=",".join(default_sources()),
-        help="Comma-separated source IDs (default: all keyless). Use --list-sources to see them.",
+        default=",".join(DEFAULT_SOURCES),
+        help="Comma-separated source IDs (default: all). Use --list-sources to see them.",
     )
     parser.add_argument("--list-sources", action="store_true", help="List available passive sources and exit")
     parser.add_argument(

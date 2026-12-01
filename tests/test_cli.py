@@ -122,7 +122,6 @@ def test_list_sources_and_credits(capsys):
     for source in (
         "crtsh",
         "hackertarget",
-        "otx",
         "certspotter",
         "urlscan",
         "wayback",
@@ -136,11 +135,9 @@ def test_list_sources_and_credits(capsys):
         "crtname",
         "scanmalware",
         "hudsonrock",
-        "chaos",
-        "virustotal",
-        "netlas",
     ):
         assert source in out
-    assert "threatminer" not in out
+    for removed in ("threatminer", "otx", "chaos", "virustotal", "netlas"):
+        assert removed not in out
     assert cli.main(["--credits"]) == 0
     assert "Elsfa7-110" in capsys.readouterr().out
