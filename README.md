@@ -114,7 +114,7 @@ Archives can be blocked by IP reputation (Internet Archive answers `429` to data
 
 Source availability and rate limits are controlled by the providers and can change. SefoFinder isolates source failures, reports them with the provider's error message, and keeps results from sources that succeeded. A source that is rate-limited or down is reported; it never aborts the run.
 
-Slow upstreams get a larger budget than `--timeout`: `crtsh` uses 2x and `commoncrawl` 1.5x, because their cold queries regularly take 30-60 seconds.
+Slow upstreams get a larger budget than `--timeout`: `crtsh` and `crtname` use 2x and `commoncrawl` 1.5x, because their cold queries regularly take 30-60 seconds.
 
 Cert Spotter also works anonymously; an optional key is read from the environment:
 

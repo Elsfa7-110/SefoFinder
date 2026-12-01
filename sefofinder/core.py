@@ -699,7 +699,7 @@ DEFAULT_SOURCES = list(SOURCES)
 
 # Some upstreams answer slowly for popular domains (crt.sh often needs 30-60s
 # for a cold query). Their per-source budget is a multiple of --timeout.
-SOURCE_TIMEOUT_SCALE = {"crtsh": 2.0, "commoncrawl": 1.5}
+SOURCE_TIMEOUT_SCALE = {"crtsh": 2.0, "crtname": 2.0, "commoncrawl": 1.5}
 
 
 def _run_source(name: str, root: str, timeout: float) -> set[str]:
