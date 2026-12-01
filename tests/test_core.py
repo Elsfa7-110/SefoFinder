@@ -258,6 +258,16 @@ def test_commoncrawl_falls_back_to_older_index(monkeypatch):
     assert len(calls) == 2
 
 
+def test_commoncrawl_no_captures_is_not_an_error(monkeypatch):
+    monkeypatch.setitem(core._CC_INDEX_CACHE, "urls", ["https://index.example/cc-index"])
+
+    def fake_fetch(url, *_a, **_k):
+        raise core.SourceError('HTTP 404: {"message": "No Captures found for: example.com"}')
+
+    monkeypatch.setattr(core, "_fetch", fake_fetch)
+    assert core.query_commoncrawl("example.com", 5) == set()
+
+
 def test_subdomaincenter_parses_array(monkeypatch):
     payload = ["a.example.com", "*.b.example.com", "badexample.com", None]
     monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
@@ -276,23 +286,130 @@ def test_arquivo_parser(monkeypatch):
     assert core.query_arquivo("example.com", 5) == {"a.example.com", "b.example.com"}
 
 
+def test_anubis_parses_array(monkeypatch):
+    payload = ["a.example.com", "*.b.example.com", "badexample.com", 7, None]
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_anubis("example.com", 5) == {"a.example.com", "b.example.com"}
+
+
+def test_anubis_accepts_wrapped_object(monkeypatch):
+    payload = {"subdomains": ["a.example.com"]}
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_anubis("example.com", 5) == {"a.example.com"}
+
+
+def test_dnsdumpster_posts_target_and_parses_rows(monkeypatch):
+    captured = {}
+
+    def fake_fetch(url, *_a, **kwargs):
+        captured["url"] = url
+        captured["data"] = kwargs.get("data")
+        return (
+            b"<table><tbody><tr><td>a.example.com</td><td>1.2.3.4<br></td></tr>"
+            b"<tr><td>badexample.com</td><td>1.2.3.5</td></tr></tbody></table>"
+        )
+
+    monkeypatch.setattr(core, "_fetch", fake_fetch)
+    assert core.query_dnsdumpster("example.com", 5) == {"a.example.com"}
+    assert captured["url"] == "https://dnsdumpster.com/htmld/"
+    assert captured["data"] == b"target=example.com"
+
+
+def test_dnsdumpster_detects_throttling(monkeypatch):
+    body = b"<html><body>You have exceeded the free limit, please wait.</body></html>"
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
+    with pytest.raises(core.SourceError, match="throttled"):
+        core.query_dnsdumpster("example.com", 5)
+
+
+def test_chaos_prefixes_relative_labels(monkeypatch):
+    monkeypatch.setenv("CHAOS_KEY", "dummy")
+    payload = {"domain": "example.com", "subdomains": ["dev", "api.example.com", "badexample.com"]}
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_chaos("example.com", 5) == {"dev.example.com", "api.example.com"}
+    monkeypatch.delenv("CHAOS_KEY")
+
+
+def test_chaos_requires_key(monkeypatch):
+    monkeypatch.delenv("CHAOS_KEY", raising=False)
+    monkeypatch.delenv("PDCP_API_KEY", raising=False)
+    with pytest.raises(core.SourceError, match="CHAOS_KEY"):
+        core.query_chaos("example.com", 5)
+
+
+def test_virustotal_paginates_with_cursor(monkeypatch):
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "dummy")
+    pages = [
+        {"data": [{"id": "a.example.com"}], "meta": {"cursor": "page2"}},
+        {"data": [{"id": "b.example.com"}, {"id": "badexample.com"}], "meta": {}},
+    ]
+    calls = []
+
+    def fake_fetch_json(url, *_a, **_k):
+        calls.append(url)
+        return pages[len(calls) - 1]
+
+    monkeypatch.setattr(core, "_fetch_json", fake_fetch_json)
+    assert core.query_virustotal("example.com", 5) == {"a.example.com", "b.example.com"}
+    assert "cursor=page2" in calls[1]
+    monkeypatch.delenv("VIRUSTOTAL_API_KEY")
+
+
+def test_virustotal_requires_key(monkeypatch):
+    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+    monkeypatch.delenv("VT_API_KEY", raising=False)
+    with pytest.raises(core.SourceError, match="VIRUSTOTAL_API_KEY"):
+        core.query_virustotal("example.com", 5)
+
+
+def test_netlas_reads_nested_data_domain(monkeypatch):
+    monkeypatch.setenv("NETLAS_API_KEY", "dummy")
+    payload = {
+        "items": [
+            {"data": {"domain": "a.example.com"}},
+            {"data": {"domain": "badexample.com"}},
+            {"data": {}},
+        ]
+    }
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_netlas("example.com", 5) == {"a.example.com"}
+    monkeypatch.delenv("NETLAS_API_KEY")
+
+
+def test_netlas_surfaces_daily_limit(monkeypatch):
+    monkeypatch.setenv("NETLAS_API_KEY", "dummy")
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: {"error": "daily request limit exceeded"})
+    with pytest.raises(core.SourceError, match="daily request limit"):
+        core.query_netlas("example.com", 5)
+    monkeypatch.delenv("NETLAS_API_KEY")
+
+
+def test_env_key_aliases(monkeypatch):
+    monkeypatch.setenv("PDCP_API_KEY", "chaos-alias")
+    assert core._env_key("chaos") == "chaos-alias"
+    monkeypatch.setenv("CHAOS_KEY", "chaos-primary")
+    assert core._env_key("chaos") == "chaos-primary"
+    monkeypatch.delenv("CHAOS_KEY")
+    monkeypatch.delenv("PDCP_API_KEY")
+
+
 # ---------------------------------------------------------------------------
 # Aggregation
 # ---------------------------------------------------------------------------
 
 
 def test_default_sources_split_keyless_and_keyed():
-    assert core.KEYED_SOURCES == {"otx"}
+    assert core.KEYED_SOURCES == {"otx", "chaos", "virustotal", "netlas"}
     assert set(core.DEFAULT_SOURCES) == set(core.SOURCES) - core.KEYED_SOURCES
-    assert core.default_sources() == core.DEFAULT_SOURCES  # no key in the environment
+    assert set(core.default_sources()) == set(core.DEFAULT_SOURCES)  # no keys in the environment
 
 
-def test_default_sources_includes_otx_when_keyed(monkeypatch):
+def test_default_sources_enable_keyed_sources_when_keys_exist(monkeypatch):
     monkeypatch.setenv("OTX_API_KEY", "dummy")
-    assert "otx" in core.default_sources()
-    monkeypatch.delenv("OTX_API_KEY")
-    monkeypatch.delenv("ALIENVAULT_OTX_KEY", raising=False)
-    assert "otx" not in core.default_sources()
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "dummy")
+    enabled = set(core.default_sources())
+    assert {"otx", "virustotal"} <= enabled
+    assert "chaos" not in enabled and "netlas" not in enabled
 
 
 def test_enumerate_merges_attribution_and_isolates_errors(monkeypatch):

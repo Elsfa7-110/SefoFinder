@@ -72,11 +72,34 @@ SOURCE_INFO = {
     "mnemonic": SourceInfo("Mnemonic PassiveDNS", "Passive DNS telemetry"),
     "commoncrawl": SourceInfo("Common Crawl", "Open web-crawl URL index"),
     "subdomaincenter": SourceInfo("subdomain.center", "Community passive-DNS aggregator"),
+    "anubis": SourceInfo("AnubisDB", "Historical passive DNS resolutions"),
+    "dnsdumpster": SourceInfo("DNSDumpster", "Google-powered passive DNS (50 rows free)"),
+    "chaos": SourceInfo("Chaos", "ProjectDiscovery bug-bounty DNS dataset", "Requires CHAOS_KEY"),
+    "virustotal": SourceInfo("VirusTotal", "Passive DNS from the VT graph", "Requires VIRUSTOTAL_API_KEY"),
+    "netlas": SourceInfo("Netlas.io", "Internet-wide scan and DNS index", "Requires NETLAS_API_KEY"),
 }
 
-# Sources that only work with an API key. They stay selectable but are not part
-# of the default set; ``default_sources()`` enables them when the key is set.
-KEYED_SOURCES = frozenset({"otx"})
+# Sources that cannot work anonymously. They stay selectable but are not part of
+# the default set; ``default_sources()`` enables them when their key is set.
+KEYED_SOURCES = frozenset({"otx", "chaos", "virustotal", "netlas"})
+
+# Environment variables checked, in order, for each keyed source's credential.
+KEY_ENV = {
+    "otx": ("OTX_API_KEY", "ALIENVAULT_OTX_KEY"),
+    "certspotter": ("CERTSPOTTER_API_KEY",),
+    "chaos": ("CHAOS_KEY", "PDCP_API_KEY"),
+    "virustotal": ("VIRUSTOTAL_API_KEY", "VT_API_KEY"),
+    "netlas": ("NETLAS_API_KEY",),
+}
+
+
+def _env_key(name: str) -> str:
+    """Return the API key configured for ``name``, or an empty string."""
+    for variable in KEY_ENV.get(name, ()):
+        value = (os.environ.get(variable) or "").strip()
+        if value:
+            return value
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -206,8 +229,9 @@ def _fetch(
     *,
     deadline: float | None = None,
     headers: dict[str, str] | None = None,
+    data: bytes | None = None,
 ) -> bytes:
-    """GET ``url`` with bounded retries/backoff and return the response body."""
+    """GET/POST ``url`` with bounded retries/backoff and return the response body."""
     request_headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json,text/plain,text/html,*/*",
@@ -223,7 +247,7 @@ def _fetch(
             raise SourceError(f"timed out after {timeout:g}s{suffix}")
         attempt_timeout = timeout if remaining is None else min(timeout, remaining)
 
-        request = urllib.request.Request(url, headers=request_headers)
+        request = urllib.request.Request(url, data=data, headers=request_headers)
         try:
             with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
                 body = response.read(MAX_BODY_BYTES + 1)
@@ -272,12 +296,12 @@ def _fetch_json(
 
 
 def _otx_headers() -> dict[str, str] | None:
-    key = (os.environ.get("OTX_API_KEY") or os.environ.get("ALIENVAULT_OTX_KEY") or "").strip()
+    key = _env_key("otx")
     return {"X-OTX-API-KEY": key} if key else None
 
 
 def _certspotter_headers() -> dict[str, str] | None:
-    key = (os.environ.get("CERTSPOTTER_API_KEY") or "").strip()
+    key = _env_key("certspotter")
     return {"Authorization": f"Bearer {key}"} if key else None
 
 
@@ -517,8 +541,9 @@ def query_commoncrawl(root: str, timeout: float = 20.0, deadline: float | None =
         try:
             body = _fetch(f"{api}?{params}", timeout, deadline=deadline)
         except SourceError as exc:
-            if "empty response" in str(exc):
-                return _clean_names(names, root)  # no captures in this crawl
+            message = str(exc).lower()
+            if "empty response" in message or "no captures" in message:
+                return _clean_names(names, root)  # crawl has no data for this domain
             last_error = exc
             continue
         text = body.decode("utf-8", errors="replace")
@@ -590,6 +615,137 @@ def query_arquivo(root: str, timeout: float = 20.0, deadline: float | None = Non
     return _clean_names(names, root)
 
 
+DNSDUMPSTER_ROW_RE = re.compile(r"<tr>\s*<td>\s*([^<\s]{3,253})\s*</td>", re.IGNORECASE)
+DNSDUMPSTER_LIMIT_MARKERS = (
+    "too many requests",
+    "rate limit",
+    "captcha",
+    "exceeded",
+    "please wait",
+)
+
+
+def query_anubis(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    url = f"https://anubisdb.com/anubis/subdomains/{urllib.parse.quote(root)}"
+    data = _fetch_json(url, timeout, deadline=deadline)
+    if isinstance(data, dict):
+        data = data.get("subdomains") or data.get("results") or []
+    if not isinstance(data, list):
+        raise SourceError("unexpected AnubisDB response (expected a JSON array)")
+    return _clean_names((item for item in data if isinstance(item, str)), root)
+
+
+def query_dnsdumpster(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    body = _fetch(
+        "https://dnsdumpster.com/htmld/",
+        timeout,
+        deadline=deadline,
+        headers={
+            "HX-Request": "true",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": "https://dnsdumpster.com/",
+        },
+        data=urllib.parse.urlencode({"target": root}).encode(),
+    )
+    text = body.decode("utf-8", errors="replace")
+    names = DNSDUMPSTER_ROW_RE.findall(text)
+    if not names:
+        lowered = text.lower()
+        if any(marker in lowered for marker in DNSDUMPSTER_LIMIT_MARKERS):
+            raise SourceError("DNSDumpster throttled or requires a captcha")
+        title = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+        if title:
+            raise SourceError(f"DNSDumpster returned an error page: {title.group(1).strip()[:120]}")
+    return _clean_names(names, root)
+
+
+def query_chaos(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    key = _env_key("chaos")
+    if not key:
+        raise SourceError("CHAOS_KEY is not set")
+    url = f"https://dns.projectdiscovery.io/dns/{urllib.parse.quote(root)}/subdomains"
+    data = _fetch_json(url, timeout, deadline=deadline, headers={"Authorization": key})
+    if not isinstance(data, dict):
+        raise SourceError("unexpected Chaos response (expected a JSON object)")
+    rows = data.get("subdomains") or []
+    if not isinstance(rows, list):
+        raise SourceError("unexpected Chaos response (missing subdomains list)")
+    # Chaos returns labels relative to the queried domain.
+    names = [row if "." in row else f"{row}.{root}" for row in rows if isinstance(row, str)]
+    return _clean_names(names, root)
+
+
+def query_virustotal(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    key = _env_key("virustotal")
+    if not key:
+        raise SourceError("VIRUSTOTAL_API_KEY is not set")
+    names: list[str] = []
+    cursor: str | None = None
+    for _page in range(MAX_PAGES):
+        params = {"limit": "40"}
+        if cursor:
+            params["cursor"] = cursor
+        url = (
+            f"https://www.virustotal.com/api/v3/domains/{urllib.parse.quote(root)}/subdomains?"
+            + urllib.parse.urlencode(params)
+        )
+        data = _fetch_json(url, timeout, deadline=deadline, headers={"x-apikey": key})
+        if not isinstance(data, dict):
+            raise SourceError("unexpected VirusTotal response (expected a JSON object)")
+        rows = data.get("data") or []
+        if not isinstance(rows, list) or not rows:
+            break
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                names.append(row["id"])
+        meta = data.get("meta")
+        cursor = meta.get("cursor") if isinstance(meta, dict) else None
+        if not cursor:
+            break
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            break
+    return _clean_names(names, root)
+
+
+def query_netlas(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    key = _env_key("netlas")
+    if not key:
+        raise SourceError("NETLAS_API_KEY is not set")
+    names: list[str] = []
+    page_size = 100
+    for page in range(MAX_PAGES):
+        params = urllib.parse.urlencode({"q": f"domain:*.{root}", "size": page_size, "from": page * page_size})
+        data = _fetch_json(
+            f"https://app.netlas.io/api/domains/?{params}",
+            timeout,
+            deadline=deadline,
+            headers={"X-API-Key": key},
+        )
+        if not isinstance(data, dict):
+            raise SourceError("unexpected Netlas response (expected a JSON object)")
+        if "items" not in data:
+            detail = data.get("detail") or data.get("title") or data.get("error")
+            if isinstance(detail, str) and detail:
+                raise SourceError(detail[:200])
+            raise SourceError("unexpected Netlas response (missing items list)")
+        items = data.get("items") or []
+        if not isinstance(items, list):
+            raise SourceError("unexpected Netlas response (missing items list)")
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            payload = item.get("data")
+            block = payload if isinstance(payload, dict) else item
+            names.append(str(block.get("domain") or block.get("host") or ""))
+        if len(items) < page_size:
+            break
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            break
+    return _clean_names(names, root)
+
+
 SOURCES: dict[str, Callable[[str, float, float | None], set[str]]] = {
     "crtsh": query_crtsh,
     "hackertarget": query_hackertarget,
@@ -602,14 +758,18 @@ SOURCES: dict[str, Callable[[str, float, float | None], set[str]]] = {
     "mnemonic": query_mnemonic,
     "commoncrawl": query_commoncrawl,
     "subdomaincenter": query_subdomaincenter,
+    "anubis": query_anubis,
+    "dnsdumpster": query_dnsdumpster,
+    "chaos": query_chaos,
+    "virustotal": query_virustotal,
+    "netlas": query_netlas,
 }
 
 
 def default_sources() -> list[str]:
     """Keyless sources, plus keyed ones whose API key is present."""
     selected = [name for name in SOURCES if name not in KEYED_SOURCES]
-    if _otx_headers():
-        selected.append("otx")
+    selected.extend(name for name in SOURCES if name in KEYED_SOURCES and _env_key(name))
     return selected
 
 
@@ -617,7 +777,7 @@ DEFAULT_SOURCES = [name for name in SOURCES if name not in KEYED_SOURCES]
 
 # Some upstreams answer slowly for popular domains (crt.sh often needs 30-60s
 # for a cold query). Their per-source budget is a multiple of --timeout.
-SOURCE_TIMEOUT_SCALE = {"crtsh": 2.0, "commoncrawl": 1.5}
+SOURCE_TIMEOUT_SCALE = {"crtsh": 2.0, "commoncrawl": 1.5, "virustotal": 1.5, "netlas": 1.5}
 
 
 def _run_source(name: str, root: str, timeout: float) -> set[str]:

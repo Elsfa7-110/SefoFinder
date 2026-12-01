@@ -131,6 +131,11 @@ def test_list_sources_and_credits(capsys):
         "mnemonic",
         "commoncrawl",
         "subdomaincenter",
+        "anubis",
+        "dnsdumpster",
+        "chaos",
+        "virustotal",
+        "netlas",
     ):
         assert source in out
     assert "threatminer" not in out
