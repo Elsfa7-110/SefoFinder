@@ -11,9 +11,9 @@ from pathlib import Path
 
 from . import __version__
 from .core import (
-    DEFAULT_SOURCES,
     SOURCE_INFO,
     SOURCES,
+    default_sources,
     enumerate_subdomains,
     normalize_domain,
 )
@@ -38,16 +38,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-s",
         "--sources",
-        default=",".join(DEFAULT_SOURCES),
-        help="Comma-separated source IDs (default: all). Use --list-sources to see them.",
+        default=",".join(default_sources()),
+        help="Comma-separated source IDs (default: all keyless). Use --list-sources to see them.",
     )
     parser.add_argument("--list-sources", action="store_true", help="List available passive sources and exit")
     parser.add_argument(
         "-t",
         "--timeout",
         type=float,
-        default=20.0,
-        help="Budget in seconds for each source, including retries (1-180, default: 20)",
+        default=30.0,
+        help="Budget in seconds for each source, including retries (1-180, default: 30)",
     )
     parser.add_argument(
         "-w",
@@ -128,7 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.list_sources:
         print("Available passive sources:")
         for key, info in SOURCE_INFO.items():
-            print(f"  {key:<14} {info.name} - {info.description} ({info.auth})")
+            print(f"  {key:<16} {info.name} - {info.description} ({info.auth})")
         return 0
     if args.credits:
         print("SefoFinder | Credits: Elsfa7-110")

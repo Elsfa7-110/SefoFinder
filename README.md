@@ -2,18 +2,25 @@
 
 # SefoFinder
 
-**SefoFinder 1.2.0** is a concurrent, passive subdomain discovery tool.
+**SefoFinder 1.3.0** is a concurrent, passive subdomain discovery tool.
 
-- Seven passive public-data sources: crt.sh, HackerTarget, AlienVault OTX, Cert Spotter, urlscan.io, Wayback Machine, and ThreatMiner
+- Ten keyless passive sources out of the box: crt.sh, Cert Spotter, HackerTarget, urlscan.io, Wayback Machine, Arquivo.pt, RapidDNS, Mnemonic PassiveDNS, Common Crawl, and subdomain.center
+- Optional eleventh source: AlienVault OTX, enabled automatically when `OTX_API_KEY` is set
 - Concurrent requests with a per-source time budget and retry/backoff for transient HTTP failures
 - Strict root-domain scope filtering, wildcard cleanup, and IDN (punycode) support
 - Source attribution for every discovered hostname
 - TXT, JSON, and CSV output
 - Single-domain, domain-list, and stdin input
 - Clean stdout: banners and progress go to stderr, so `--json` is always valid JSON
-- No API keys required for the default source set; optional keys improve upstream rate limits
 
 **Credits: Elsfa7-110**
+
+## What changed in 1.3.0
+
+- **Added:** `rapiddns`, `mnemonic`, `commoncrawl`, `subdomaincenter`, and `arquivo`
+- **Removed:** `threatminer` — the API has been offline (Cloudflare 522) and no longer returns data
+- **Changed:** `otx` now needs an API key (AlienVault blocks anonymous passive-DNS access), so it is opt-in and auto-enabled when `OTX_API_KEY` is exported
+- **Changed:** `crtsh` and `commoncrawl` get a larger per-source budget because their cold queries are slow; default `--timeout` is now 30s
 
 ## Responsible use
 
@@ -36,14 +43,14 @@ python -m sefofinder --help
 ## Usage
 
 ```bash
-# Run all seven passive sources
+# Run every available source
 sefofinder -d example.com
 
 # Show available source IDs
 sefofinder --list-sources
 
 # Select a subset
-sefofinder -d example.com --sources crtsh,otx,certspotter
+sefofinder -d example.com --sources crtsh,certspotter,rapiddns
 
 # Save results
 sefofinder -d example.com -o results.txt
@@ -55,7 +62,7 @@ sefofinder -dL domains.txt -o all-results.json
 cat domains.txt | sefofinder --json
 
 # Tune the per-source time budget and parallelism
-sefofinder -d example.com --timeout 30 --workers 7
+sefofinder -d example.com --timeout 45 --workers 7
 
 # Machine-readable output without progress noise
 sefofinder -d example.com --json --quiet
@@ -66,14 +73,24 @@ sefofinder -d example.com --json --quiet
 | ID | Provider | Data type | Auth |
 |---|---|---|---|
 | `crtsh` | crt.sh | Certificate Transparency | No key |
+| `certspotter` | Cert Spotter | Certificate Transparency API | Optional `CERTSPOTTER_API_KEY` |
 | `hackertarget` | HackerTarget | Passive DNS / host search | No key |
-| `otx` | AlienVault OTX | Passive DNS | Optional `OTX_API_KEY` |
-| `certspotter` | Cert Spotter | Certificate Transparency | Optional `CERTSPOTTER_API_KEY` |
 | `urlscan` | urlscan.io | Public scan index | No key |
 | `wayback` | Internet Archive | Archived URLs | No key |
-| `threatminer` | ThreatMiner | Passive DNS intelligence | No key |
+| `arquivo` | Arquivo.pt | Web archive URL index | No key |
+| `rapiddns` | RapidDNS | Passive DNS aggregation | No key |
+| `mnemonic` | Mnemonic PassiveDNS | Passive DNS telemetry | No key |
+| `commoncrawl` | Common Crawl | Open web-crawl URL index | No key |
+| `subdomaincenter` | subdomain.center | Community passive-DNS aggregator | No key |
+| `otx` | AlienVault OTX | Passive DNS intelligence | Requires `OTX_API_KEY` |
+
+The default run uses every keyless source. `otx` is added automatically when `OTX_API_KEY` (or `ALIENVAULT_OTX_KEY`) is exported; without a key it is skipped instead of failing.
+
+Archives can be blocked by IP reputation (Internet Archive answers `429` to datacenter ranges). `arquivo` covers the same use case when `wayback` is throttled, and a throttled source is reported without affecting the others.
 
 Source availability and rate limits are controlled by the providers and can change. SefoFinder isolates source failures, reports them with the provider's error message, and keeps results from sources that succeeded. A source that is rate-limited or down is reported; it never aborts the run.
+
+Slow upstreams get a larger budget than `--timeout`: `crtsh` uses 2x and `commoncrawl` 1.5x, because their cold queries regularly take 30-60 seconds.
 
 Optional keys are read from the environment:
 
@@ -88,9 +105,9 @@ export CERTSPOTTER_API_KEY="..."
 |---|---|
 | `-d, --domain` | Root domain (URLs, `*.` wildcards, and `host:port` are accepted) |
 | `-dL, --domain-list` | File containing one root domain per line (`#` comments allowed) |
-| `-s, --sources` | Comma-separated source IDs; all seven are enabled by default |
+| `-s, --sources` | Comma-separated source IDs; every keyless source is enabled by default |
 | `--list-sources` | List available providers |
-| `-t, --timeout` | Time budget per source in seconds, including retries (1–180, default 20) |
+| `-t, --timeout` | Base time budget per source in seconds, including retries (1–180, default 30) |
 | `-w, --workers` | Maximum concurrent source queries (1–12, default 5) |
 | `-o, --output` | Output path; `.json` and `.csv` inferred by extension, otherwise TXT |
 | `--json` | Print JSON to stdout |

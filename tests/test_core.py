@@ -31,9 +31,24 @@ def test_normalize_domain(value, expected):
 
 @pytest.mark.parametrize(
     "value",
-    ["", "  ", "localhost", "https://", "example.com/path", "-bad.example.com", "bad-.example.com",
-     "exa mple.com", "example..com", "*..example.com", None, 123,
-     "example.com:notaport", "under_score.example.com", "1.2.3.4", "example.123"],
+    [
+        "",
+        "  ",
+        "localhost",
+        "https://",
+        "example.com/path",
+        "-bad.example.com",
+        "bad-.example.com",
+        "exa mple.com",
+        "example..com",
+        "*..example.com",
+        None,
+        123,
+        "example.com:notaport",
+        "under_score.example.com",
+        "1.2.3.4",
+        "example.123",
+    ],
 )
 def test_reject_invalid_domain(value):
     with pytest.raises(ValueError):
@@ -181,17 +196,84 @@ def test_wayback_surfaces_html_error(monkeypatch):
         core.query_wayback("example.com", 5)
 
 
-def test_threatminer_parser(monkeypatch):
-    payload = {"status_code": "200", "results": ["a.example.com", "badexample.com"]}
-    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
-    assert core.query_threatminer("example.com", 5) == {"a.example.com"}
+def test_rapiddns_parses_table_rows(monkeypatch):
+    cell = (
+        '<tr>\n  <th scope="row ">{i}</th>\n  <td>{host}</td>\n'
+        '  <td><a href="/sameip/x">x</a></td>\n  <td>A</td>\n</tr>'
+    )
+    hosts = ["a.example.com", "badexample.com", "*.c.example.com"]
+    rows = "".join(cell.format(i=i, host=host) for i, host in enumerate(hosts, 1))
+    body = f"<html><table><tbody>{rows}</tbody></table></html>".encode()
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
+    assert core.query_rapiddns("example.com", 5) == {"a.example.com", "c.example.com"}
 
 
-def test_threatminer_non_200_raises(monkeypatch):
-    payload = {"status_code": "404", "status_message": "not found"}
+def test_rapiddns_detects_block_page(monkeypatch):
+    body = b"<html><head><title>Just a moment...</title></head></html>"
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
+    with pytest.raises(core.SourceError, match="bot-protection"):
+        core.query_rapiddns("example.com", 5)
+
+
+def test_mnemonic_parser_and_pagination(monkeypatch):
+    pages = {
+        0: {"responseCode": 200, "count": 3, "data": [{"query": "a.example.com"}, {"query": "tesla.com"}]},
+        2: {"responseCode": 200, "count": 3, "data": [{"query": "b.example.com", "rrname": "b.example.com"}]},
+    }
+
+    def fake_fetch_json(url, *_a, **_k):
+        offset = int(url.rsplit("offset=", 1)[1])
+        return pages[offset]
+
+    monkeypatch.setattr(core, "_fetch_json", fake_fetch_json)
+    assert core.query_mnemonic("example.com", 5) == {"a.example.com", "b.example.com"}
+
+
+def test_mnemonic_surfaces_error_status(monkeypatch):
+    payload = {"responseCode": 404, "messages": [{"message": "no data found"}]}
     monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
-    with pytest.raises(core.SourceError, match="not found"):
-        core.query_threatminer("example.com", 5)
+    with pytest.raises(core.SourceError, match="no data found"):
+        core.query_mnemonic("example.com", 5)
+
+
+def test_commoncrawl_parses_jsonl_and_caches_index(monkeypatch):
+    monkeypatch.setitem(core._CC_INDEX_CACHE, "urls", ["https://index.example/cc-index"])
+    body = b'{"url": "https://a.example.com/x"}\n{"url": "http://b.example.com:8080/y"}\nnot-json\n'
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
+    assert core.query_commoncrawl("example.com", 5) == {"a.example.com", "b.example.com"}
+
+
+def test_commoncrawl_falls_back_to_older_index(monkeypatch):
+    monkeypatch.setitem(core._CC_INDEX_CACHE, "urls", ["https://new.example/cc", "https://old.example/cc"])
+    calls = []
+
+    def fake_fetch(url, *_a, **_k):
+        calls.append(url)
+        if url.startswith("https://new.example"):
+            return b"<html>504 Gateway Time-out</html>"
+        return b'{"url": "https://a.example.com/"}\n'
+
+    monkeypatch.setattr(core, "_fetch", fake_fetch)
+    assert core.query_commoncrawl("example.com", 5) == {"a.example.com"}
+    assert len(calls) == 2
+
+
+def test_subdomaincenter_parses_array(monkeypatch):
+    payload = ["a.example.com", "*.b.example.com", "badexample.com", None]
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_subdomaincenter("example.com", 5) == {"a.example.com", "b.example.com"}
+
+
+def test_subdomaincenter_surfaces_busy_error(monkeypatch):
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: {"error": "server busy"})
+    with pytest.raises(core.SourceError, match="server busy"):
+        core.query_subdomaincenter("example.com", 5)
+
+
+def test_arquivo_parser(monkeypatch):
+    body = b'{"url": "https://a.example.com/1"}\n{"url": "https://b.example.com:8443/x"}\n'
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
+    assert core.query_arquivo("example.com", 5) == {"a.example.com", "b.example.com"}
 
 
 # ---------------------------------------------------------------------------
@@ -199,9 +281,18 @@ def test_threatminer_non_200_raises(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_all_default_sources_registered():
-    assert len(core.DEFAULT_SOURCES) == 7
-    assert set(core.DEFAULT_SOURCES) == set(core.SOURCES)
+def test_default_sources_split_keyless_and_keyed():
+    assert core.KEYED_SOURCES == {"otx"}
+    assert set(core.DEFAULT_SOURCES) == set(core.SOURCES) - core.KEYED_SOURCES
+    assert core.default_sources() == core.DEFAULT_SOURCES  # no key in the environment
+
+
+def test_default_sources_includes_otx_when_keyed(monkeypatch):
+    monkeypatch.setenv("OTX_API_KEY", "dummy")
+    assert "otx" in core.default_sources()
+    monkeypatch.delenv("OTX_API_KEY")
+    monkeypatch.delenv("ALIENVAULT_OTX_KEY", raising=False)
+    assert "otx" not in core.default_sources()
 
 
 def test_enumerate_merges_attribution_and_isolates_errors(monkeypatch):

@@ -119,7 +119,20 @@ def test_no_input_and_tty_errors(capsys, monkeypatch):
 def test_list_sources_and_credits(capsys):
     assert cli.main(["--list-sources"]) == 0
     out = capsys.readouterr().out
-    for source in ("crtsh", "hackertarget", "otx", "certspotter", "urlscan", "wayback", "threatminer"):
+    for source in (
+        "crtsh",
+        "hackertarget",
+        "otx",
+        "certspotter",
+        "urlscan",
+        "wayback",
+        "arquivo",
+        "rapiddns",
+        "mnemonic",
+        "commoncrawl",
+        "subdomaincenter",
+    ):
         assert source in out
+    assert "threatminer" not in out
     assert cli.main(["--credits"]) == 0
     assert "Elsfa7-110" in capsys.readouterr().out

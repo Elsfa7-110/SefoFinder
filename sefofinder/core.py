@@ -26,16 +26,18 @@ from dataclasses import dataclass
 
 __all__ = [
     "DEFAULT_SOURCES",
+    "KEYED_SOURCES",
     "SOURCE_INFO",
     "SOURCES",
     "SourceError",
     "SourceInfo",
+    "default_sources",
     "enumerate_subdomains",
     "in_scope",
     "normalize_domain",
 ]
 
-USER_AGENT = "SefoFinder/1.2 (+passive-subdomain-enumeration; Elsfa7-110)"
+USER_AGENT = "SefoFinder/1.3 (+passive-subdomain-enumeration; Elsfa7-110)"
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_ATTEMPTS = 3  # initial try + 2 retries
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
@@ -44,6 +46,7 @@ MAX_PAGES = 10
 
 LABEL_RE = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 TOKEN_SPLIT_RE = re.compile(r"[\s,;]+")
+_CC_INDEX_CACHE: dict[str, list[str]] = {}
 
 
 class SourceError(RuntimeError):
@@ -60,12 +63,20 @@ class SourceInfo:
 SOURCE_INFO = {
     "crtsh": SourceInfo("crt.sh", "Certificate Transparency logs"),
     "hackertarget": SourceInfo("HackerTarget", "Passive DNS / host search"),
-    "otx": SourceInfo("AlienVault OTX", "Passive DNS threat-intelligence data", "Optional OTX_API_KEY"),
+    "otx": SourceInfo("AlienVault OTX", "Passive DNS threat intelligence", "Requires OTX_API_KEY"),
     "certspotter": SourceInfo("Cert Spotter", "Certificate Transparency API", "Optional CERTSPOTTER_API_KEY"),
     "urlscan": SourceInfo("urlscan.io", "Public web-scan index"),
     "wayback": SourceInfo("Wayback Machine", "Internet Archive URL index"),
-    "threatminer": SourceInfo("ThreatMiner", "Public passive-DNS intelligence"),
+    "arquivo": SourceInfo("Arquivo.pt", "Web archive URL index (Wayback fallback)"),
+    "rapiddns": SourceInfo("RapidDNS", "Passive DNS aggregation"),
+    "mnemonic": SourceInfo("Mnemonic PassiveDNS", "Passive DNS telemetry"),
+    "commoncrawl": SourceInfo("Common Crawl", "Open web-crawl URL index"),
+    "subdomaincenter": SourceInfo("subdomain.center", "Community passive-DNS aggregator"),
 }
+
+# Sources that only work with an API key. They stay selectable but are not part
+# of the default set; ``default_sources()`` enables them when the key is set.
+KEYED_SOURCES = frozenset({"otx"})
 
 
 # ---------------------------------------------------------------------------
@@ -413,18 +424,170 @@ def query_wayback(root: str, timeout: float = 20.0, deadline: float | None = Non
     return _clean_names(names, root)
 
 
-def query_threatminer(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
-    params = urllib.parse.urlencode({"q": root, "rt": "5"})
-    data = _fetch_json("https://api.threatminer.org/v2/domain.php?" + params, timeout, deadline=deadline)
-    if not isinstance(data, dict):
-        raise SourceError("unexpected ThreatMiner response (expected a JSON object)")
-    status = str(data.get("status_code", "200"))
-    if status != "200":
-        raise SourceError(data.get("status_message") or f"ThreatMiner status {status}")
-    rows = data.get("results") or []
-    if not isinstance(rows, list):
-        raise SourceError("unexpected ThreatMiner response (missing results list)")
-    return _clean_names((row for row in rows if isinstance(row, str)), root)
+RAPIDDNS_ROW_RE = re.compile(r"<tr>\s*<th[^>]*>[^<]*</th>\s*<td>\s*(.*?)\s*</td>", re.IGNORECASE | re.DOTALL)
+TAG_RE = re.compile(r"<[^>]+>")
+BLOCK_PAGE_MARKERS = (
+    "just a moment",
+    "attention required",
+    "cf-browser-verification",
+    "access denied",
+    "enable javascript and cookies",
+)
+
+
+def query_rapiddns(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    names: list[str] = []
+    for page in range(1, MAX_PAGES + 1):
+        url = f"https://rapiddns.io/subdomain/{urllib.parse.quote(root)}?" + urllib.parse.urlencode(
+            {"full": "1", "page": page}
+        )
+        text = _fetch(url, timeout, deadline=deadline).decode("utf-8", errors="replace")
+        if any(marker in text[:4000].lower() for marker in BLOCK_PAGE_MARKERS):
+            raise SourceError("RapidDNS returned a bot-protection page")
+        rows = RAPIDDNS_ROW_RE.findall(text)
+        names.extend(TAG_RE.sub("", row).strip() for row in rows)
+        if len(rows) < 100:
+            break
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            break
+    return _clean_names(names, root)
+
+
+def query_mnemonic(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    names: list[str] = []
+    offset = 0
+    page_size = 1000
+    for _page in range(MAX_PAGES):
+        params = urllib.parse.urlencode({"limit": page_size, "offset": offset})
+        url = f"https://api.mnemonic.no/pdns/v3/{urllib.parse.quote(root)}?{params}"
+        data = _fetch_json(url, timeout, deadline=deadline)
+        if not isinstance(data, dict):
+            raise SourceError("unexpected Mnemonic response (expected a JSON object)")
+        code = str(data.get("responseCode", "200"))
+        if code != "200":
+            messages = data.get("messages") or []
+            detail = messages[0].get("message") if messages and isinstance(messages[0], dict) else None
+            raise SourceError(detail or f"Mnemonic status {code}")
+        rows = data.get("data") or []
+        if not isinstance(rows, list):
+            raise SourceError("unexpected Mnemonic response (missing data list)")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            names.append(row.get("query", ""))
+            names.append(row.get("rrname", ""))
+        offset += len(rows)
+        total = data.get("count")
+        if not rows or not isinstance(total, int) or offset >= total:
+            break
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            break
+    return _clean_names(names, root)
+
+
+def _commoncrawl_indexes(timeout: float, deadline: float | None = None) -> list[str]:
+    """Return CDX API endpoints, newest crawl first."""
+    cached = _CC_INDEX_CACHE.get("urls")
+    if cached:
+        return cached  # type: ignore[return-value]
+    data = _fetch_json("https://index.commoncrawl.org/collinfo.json", timeout, deadline=deadline)
+    if not isinstance(data, list):
+        raise SourceError("unexpected Common Crawl response (expected a JSON array)")
+    urls: list[str] = []
+    for entry in data:
+        if isinstance(entry, dict):
+            api = entry.get("cdx-api")
+            if isinstance(api, str) and api.startswith("https://"):
+                urls.append(api)
+    if not urls:
+        raise SourceError("Common Crawl advertised no CDX index")
+    _CC_INDEX_CACHE["urls"] = urls
+    return urls
+
+
+def query_commoncrawl(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    names: list[str] = []
+    last_error: SourceError | None = None
+    for api in _commoncrawl_indexes(timeout, deadline)[:3]:
+        params = urllib.parse.urlencode(
+            {"url": f"*.{root}", "output": "json", "fl": "url", "collapse": "urlkey", "limit": 5000}
+        )
+        try:
+            body = _fetch(f"{api}?{params}", timeout, deadline=deadline)
+        except SourceError as exc:
+            if "empty response" in str(exc):
+                return _clean_names(names, root)  # no captures in this crawl
+            last_error = exc
+            continue
+        text = body.decode("utf-8", errors="replace")
+        if text.lstrip().startswith("<"):
+            last_error = SourceError("Common Crawl index returned an HTML error page")
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            url = row.get("url") if isinstance(row, dict) else None
+            if isinstance(url, str):
+                names.append(url)
+        found = _clean_names(names, root)
+        if found:
+            return found
+    if last_error is not None and not names:
+        raise last_error
+    return _clean_names(names, root)
+
+
+def query_subdomaincenter(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    url = "https://api.subdomain.center/?" + urllib.parse.urlencode({"domain": root})
+    data = _fetch_json(url, timeout, deadline=deadline)
+    if not isinstance(data, list):
+        raise SourceError(data.get("error") if isinstance(data, dict) else "unexpected response")
+    return _clean_names((item for item in data if isinstance(item, str)), root)
+
+
+def query_arquivo(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    names: list[str] = []
+    page_size = 5000
+    for page in range(2):
+        params = urllib.parse.urlencode(
+            {
+                "url": f"*.{root}/*",
+                "output": "json",
+                "fl": "url",
+                "limit": page_size,
+                "offset": page * page_size,
+            }
+        )
+        body = _fetch("https://arquivo.pt/wayback/cdx?" + params, timeout, deadline=deadline)
+        text = body.decode("utf-8", errors="replace")
+        if text.lstrip().startswith("<"):
+            raise SourceError("Arquivo.pt returned an HTML error page")
+        rows = 0
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rows += 1
+            url = row.get("url") if isinstance(row, dict) else None
+            if isinstance(url, str):
+                names.append(url)
+        if rows < page_size:
+            break
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            break
+    return _clean_names(names, root)
 
 
 SOURCES: dict[str, Callable[[str, float, float | None], set[str]]] = {
@@ -434,21 +597,41 @@ SOURCES: dict[str, Callable[[str, float, float | None], set[str]]] = {
     "certspotter": query_certspotter,
     "urlscan": query_urlscan,
     "wayback": query_wayback,
-    "threatminer": query_threatminer,
+    "arquivo": query_arquivo,
+    "rapiddns": query_rapiddns,
+    "mnemonic": query_mnemonic,
+    "commoncrawl": query_commoncrawl,
+    "subdomaincenter": query_subdomaincenter,
 }
-DEFAULT_SOURCES = list(SOURCES)
+
+
+def default_sources() -> list[str]:
+    """Keyless sources, plus keyed ones whose API key is present."""
+    selected = [name for name in SOURCES if name not in KEYED_SOURCES]
+    if _otx_headers():
+        selected.append("otx")
+    return selected
+
+
+DEFAULT_SOURCES = [name for name in SOURCES if name not in KEYED_SOURCES]
+
+# Some upstreams answer slowly for popular domains (crt.sh often needs 30-60s
+# for a cold query). Their per-source budget is a multiple of --timeout.
+SOURCE_TIMEOUT_SCALE = {"crtsh": 2.0, "commoncrawl": 1.5}
 
 
 def _run_source(name: str, root: str, timeout: float) -> set[str]:
     # The budget starts when the source actually starts running, not when the
     # batch was submitted, so queued sources are not starved by --workers.
-    return SOURCES[name](root, timeout, time.monotonic() + timeout)
+    # Slow upstreams get a scaled budget instead of starving the rest.
+    budget = timeout * SOURCE_TIMEOUT_SCALE.get(name, 1.0)
+    return SOURCES[name](root, budget, time.monotonic() + budget)
 
 
 def enumerate_subdomains(
     root: str,
     sources: Iterable[str],
-    timeout: float = 20.0,
+    timeout: float = 30.0,
     workers: int = 5,
 ) -> tuple[list[dict], dict[str, str]]:
     """Query ``sources`` for ``root`` and return ``(findings, errors)``."""
@@ -457,11 +640,7 @@ def enumerate_subdomains(
         raise ValueError("Timeout must be greater than zero.")
     if isinstance(sources, str):
         sources = sources.split(",")
-    selected = list(
-        dict.fromkeys(
-            item.strip().lower() for item in sources if isinstance(item, str) and item.strip()
-        )
-    )
+    selected = list(dict.fromkeys(item.strip().lower() for item in sources if isinstance(item, str) and item.strip()))
     unknown = sorted(set(selected) - set(SOURCES))
     if unknown:
         raise ValueError("Unknown source(s): " + ", ".join(unknown))
