@@ -14,32 +14,6 @@
 
 **Credits: Elsfa7-110**
 
-## What changed in 1.6.0
-
-- **Removed:** `otx`, `chaos`, `virustotal`, and `netlas` — every source in the tool now works without credentials
-- **Removed:** the key registry (`KEY_ENV`, `KEYED_SOURCES`, `default_sources()`); `DEFAULT_SOURCES` is simply every registered source
-- **Kept:** `CERTSPOTTER_API_KEY` remains optional — it only raises Cert Spotter's rate limit and is never required
-
-## What changed in 1.5.0
-
-- **Added:** `crtname` (crt.name CT search — the highest-yield new source), `scanmalware` (CT-derived DNS records), and `hudsonrock` (hostnames harvested from infostealer logs)
-- **Changed:** crt.name answers text/plain to browsers and JSON to API clients; the parser accepts both
-- **Changed:** scanmalware sheds load under pressure with a populated `error` field — partial rows are kept, and the error is only surfaced when nothing usable came back
-
-## What changed in 1.4.0
-
-- **Added:** `anubis` and `dnsdumpster` as keyless sources
-- **Added:** `chaos`, `virustotal`, and `netlas` as key-gated sources; each is enabled automatically when `CHAOS_KEY`, `VIRUSTOTAL_API_KEY`, or `NETLAS_API_KEY` is present
-- **Changed:** key handling is centralised in `KEY_ENV`, with alias support (`VT_API_KEY`, `PDCP_API_KEY`, `ALIENVAULT_OTX_KEY`)
-- **Changed:** key-gated sources fail fast with an actionable message (`CHAOS_KEY is not set`) instead of a network error
-
-## What changed in 1.3.0
-
-- **Added:** `rapiddns`, `mnemonic`, `commoncrawl`, `subdomaincenter`, and `arquivo`
-- **Removed:** `threatminer` — the API has been offline (Cloudflare 522) and no longer returns data
-- **Changed:** `otx` now needs an API key (AlienVault blocks anonymous passive-DNS access), so it is opt-in and auto-enabled when `OTX_API_KEY` is exported
-- **Changed:** `crtsh` and `commoncrawl` get a larger per-source budget because their cold queries are slow; default `--timeout` is now 30s
-
 ## Responsible use
 
 Use SefoFinder only for domains you own or have explicit permission to assess. It queries public passive datasets only. It does not brute-force names, perform active DNS enumeration, resolve targets, scan ports, probe services, or exploit vulnerabilities. Public datasets may be incomplete, rate-limited, or temporarily unavailable; a source error does not mean a domain has no subdomains.
