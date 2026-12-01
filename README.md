@@ -2,9 +2,9 @@
 
 # SefoFinder
 
-**SefoFinder 1.4.0** is a concurrent, passive subdomain discovery tool.
+**SefoFinder 1.5.0** is a concurrent, passive subdomain discovery tool.
 
-- Twelve keyless passive sources out of the box: crt.sh, Cert Spotter, HackerTarget, urlscan.io, Wayback Machine, Arquivo.pt, RapidDNS, Mnemonic PassiveDNS, Common Crawl, subdomain.center, AnubisDB, and DNSDumpster
+- Fifteen keyless passive sources out of the box: crt.sh, crt.name, Cert Spotter, HackerTarget, urlscan.io, Wayback Machine, Arquivo.pt, RapidDNS, Mnemonic PassiveDNS, Common Crawl, subdomain.center, AnubisDB, DNSDumpster, scanmalware, and Hudson Rock
 - Four optional key-gated sources: AlienVault OTX, Chaos, VirusTotal, and Netlas — enabled automatically when their API key is exported
 - Concurrent requests with a per-source time budget and retry/backoff for transient HTTP failures
 - Strict root-domain scope filtering, wildcard cleanup, and IDN (punycode) support
@@ -14,6 +14,12 @@
 - Clean stdout: banners and progress go to stderr, so `--json` is always valid JSON
 
 **Credits: Elsfa7-110**
+
+## What changed in 1.5.0
+
+- **Added:** `crtname` (crt.name CT search — the highest-yield new source), `scanmalware` (CT-derived DNS records), and `hudsonrock` (hostnames harvested from infostealer logs)
+- **Changed:** crt.name answers text/plain to browsers and JSON to API clients; the parser accepts both
+- **Changed:** scanmalware sheds load under pressure with a populated `error` field — partial rows are kept, and the error is only surfaced when nothing usable came back
 
 ## What changed in 1.4.0
 
@@ -91,6 +97,9 @@ sefofinder -d example.com --json --quiet
 | `subdomaincenter` | subdomain.center | Community passive-DNS aggregator | No key |
 | `anubis` | AnubisDB | Historical passive DNS resolutions | No key |
 | `dnsdumpster` | DNSDumpster | Passive DNS via HTML report (50 rows free) | No key |
+| `crtname` | crt.name | Certificate Transparency search | No key |
+| `scanmalware` | scanmalware.com | CT-derived DNS record index | No key |
+| `hudsonrock` | Hudson Rock | Hostnames leaked in infostealer logs | No key |
 | `chaos` | Chaos | ProjectDiscovery bug-bounty DNS dataset | Requires `CHAOS_KEY` |
 | `virustotal` | VirusTotal | Passive DNS from the VT graph | Requires `VIRUSTOTAL_API_KEY` |
 | `netlas` | Netlas.io | Internet-wide scan and DNS index | Requires `NETLAS_API_KEY` |

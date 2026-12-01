@@ -74,6 +74,9 @@ SOURCE_INFO = {
     "subdomaincenter": SourceInfo("subdomain.center", "Community passive-DNS aggregator"),
     "anubis": SourceInfo("AnubisDB", "Historical passive DNS resolutions"),
     "dnsdumpster": SourceInfo("DNSDumpster", "Google-powered passive DNS (50 rows free)"),
+    "hudsonrock": SourceInfo("Hudson Rock", "Hostnames leaked in infostealer logs"),
+    "crtname": SourceInfo("crt.name", "Certificate Transparency search"),
+    "scanmalware": SourceInfo("scanmalware.com", "CT-derived DNS record index"),
     "chaos": SourceInfo("Chaos", "ProjectDiscovery bug-bounty DNS dataset", "Requires CHAOS_KEY"),
     "virustotal": SourceInfo("VirusTotal", "Passive DNS from the VT graph", "Requires VIRUSTOTAL_API_KEY"),
     "netlas": SourceInfo("Netlas.io", "Internet-wide scan and DNS index", "Requires NETLAS_API_KEY"),
@@ -746,6 +749,78 @@ def query_netlas(root: str, timeout: float = 20.0, deadline: float | None = None
     return _clean_names(names, root)
 
 
+def query_crtname(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    url = "https://crt.name/v1/search?" + urllib.parse.urlencode({"apex": root})
+    text = _fetch(url, timeout, deadline=deadline).decode("utf-8", errors="replace")
+    stripped = text.lstrip()
+    if stripped.startswith("<"):
+        raise SourceError("crt.name returned an HTML page instead of hostnames")
+    names: list[str] = []
+    if stripped.startswith(("[", "{")):
+        # The endpoint answers text/plain for browsers and JSON for API clients.
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise SourceError("invalid JSON from crt.name") from exc
+        if isinstance(data, dict):
+            data = data.get("subdomains") or data.get("results") or []
+        if not isinstance(data, list):
+            raise SourceError("unexpected crt.name response (expected a list)")
+        for row in data:
+            if isinstance(row, dict):
+                names.append(str(row.get("sub") or row.get("name") or ""))
+            elif isinstance(row, str):
+                names.append(row)
+    else:
+        names = text.splitlines()
+    return _clean_names(names, root)
+
+
+def query_scanmalware(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    url = f"https://scanmalware.com/api/v1/ct/dns/{urllib.parse.quote(root)}"
+    data = _fetch_json(url, timeout, deadline=deadline)
+    if not isinstance(data, dict):
+        raise SourceError("unexpected scanmalware response (expected a JSON object)")
+    names: list[str] = []
+    for row in data.get("dns_records") or []:
+        if isinstance(row, dict) and isinstance(row.get("domain"), str):
+            names.append(row["domain"])
+    for bucket in ("subdomains", "subdomains_unresolved"):
+        for item in data.get(bucket) or []:
+            if isinstance(item, str):
+                names.append(item)
+    found = _clean_names(names, root)
+    if not found:
+        # The API sheds load with a populated "error" and empty result sets;
+        # partial answers still carry usable rows, so only complain when empty.
+        error = data.get("error")
+        if isinstance(error, str) and error.strip():
+            raise SourceError(error.strip()[:200])
+    return found
+
+
+def query_hudsonrock(root: str, timeout: float = 20.0, deadline: float | None = None) -> set[str]:
+    url = "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?" + urllib.parse.urlencode(
+        {"domain": root}
+    )
+    data = _fetch_json(url, timeout, deadline=deadline)
+    if not isinstance(data, dict):
+        raise SourceError("unexpected Hudson Rock response (expected a JSON object)")
+    block = data.get("data")
+    if not isinstance(block, dict):
+        return set()
+    urls: list[str] = []
+    for bucket in ("all_urls", "employees_urls", "clients_urls"):
+        rows = block.get(bucket)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            url_value = row.get("url") if isinstance(row, dict) else row
+            if isinstance(url_value, str) and url_value:
+                urls.append(url_value)
+    return _clean_names(urls, root)
+
+
 SOURCES: dict[str, Callable[[str, float, float | None], set[str]]] = {
     "crtsh": query_crtsh,
     "hackertarget": query_hackertarget,
@@ -760,6 +835,9 @@ SOURCES: dict[str, Callable[[str, float, float | None], set[str]]] = {
     "subdomaincenter": query_subdomaincenter,
     "anubis": query_anubis,
     "dnsdumpster": query_dnsdumpster,
+    "crtname": query_crtname,
+    "scanmalware": query_scanmalware,
+    "hudsonrock": query_hudsonrock,
     "chaos": query_chaos,
     "virustotal": query_virustotal,
     "netlas": query_netlas,

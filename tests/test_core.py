@@ -384,6 +384,72 @@ def test_netlas_surfaces_daily_limit(monkeypatch):
     monkeypatch.delenv("NETLAS_API_KEY")
 
 
+def test_crtname_parses_json_objects(monkeypatch):
+    body = b'[{"sub": "tesla.com"}, {"sub": "auth.tesla.com"}, {"sub": "badexample.org"}]'
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
+    assert core.query_crtname("tesla.com", 5) == {"tesla.com", "auth.tesla.com"}
+
+
+def test_crtname_parses_plain_text(monkeypatch):
+    body = b"tesla.com\nauth.tesla.com\nbadexample.org\n*.wild.tesla.com\n"
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: body)
+    assert core.query_crtname("tesla.com", 5) == {"tesla.com", "auth.tesla.com", "wild.tesla.com"}
+
+
+def test_crtname_rejects_html(monkeypatch):
+    monkeypatch.setattr(core, "_fetch", lambda *_a, **_k: b"<html>blocked</html>")
+    with pytest.raises(core.SourceError, match="HTML"):
+        core.query_crtname("tesla.com", 5)
+
+
+def test_scanmalware_merges_records_and_subdomains(monkeypatch):
+    payload = {
+        "dns_records": [{"domain": "a.example.com"}, "junk"],
+        "subdomains": ["b.example.com", "badexample.com", 5],
+        "subdomains_unresolved": ["c.example.com"],
+    }
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_scanmalware("example.com", 5) == {
+        "a.example.com",
+        "b.example.com",
+        "c.example.com",
+    }
+
+
+def test_scanmalware_keeps_partial_data_despite_error(monkeypatch):
+    payload = {"dns_records": [{"domain": "a.example.com"}], "error": "back pressure"}
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_scanmalware("example.com", 5) == {"a.example.com"}
+
+
+def test_scanmalware_surfaces_error_when_empty(monkeypatch):
+    payload = {"dns_records": [], "subdomains": [], "error": "CT data temporarily unavailable"}
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    with pytest.raises(core.SourceError, match="temporarily unavailable"):
+        core.query_scanmalware("example.com", 5)
+
+
+def test_hudsonrock_collects_url_buckets(monkeypatch):
+    payload = {
+        "data": {
+            "all_urls": [{"url": "https://sso.example.com/adfs/ls"}, {"url": "https://example.com/"}],
+            "employees_urls": [{"url": "https://vpn.example.com/"}],
+            "clients_urls": [{"url": "https://badexample.org/x"}],
+        }
+    }
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: payload)
+    assert core.query_hudsonrock("example.com", 5) == {
+        "sso.example.com",
+        "example.com",
+        "vpn.example.com",
+    }
+
+
+def test_hudsonrock_tolerates_missing_data(monkeypatch):
+    monkeypatch.setattr(core, "_fetch_json", lambda *_a, **_k: {"total": 0})
+    assert core.query_hudsonrock("example.com", 5) == set()
+
+
 def test_env_key_aliases(monkeypatch):
     monkeypatch.setenv("PDCP_API_KEY", "chaos-alias")
     assert core._env_key("chaos") == "chaos-alias"
